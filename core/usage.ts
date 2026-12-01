@@ -214,23 +214,41 @@ export function tierDisplay(
 export function buildUsageSummary(payload: GridAccountPayload): UsageSummary {
   const { eleBill = {}, dayElecQuantity31 = {}, monthElecQuantity = {} } = payload
 
-  const days = (dayElecQuantity31.sevenEleList || [])
-    .filter(
-      ({ dayElePq }) =>
-        dayElePq !== '' &&
-        dayElePq != null &&
-        !Number.isNaN(Number(dayElePq))
-    )
-    .map(({ day, dayElePq }) => ({ day: String(day), value: Number(dayElePq) }))
-    .sort((a, b) => a.day.localeCompare(b.day))
+  /**
+   * 本月 / 上月是两次日数据请求，接口若没按区间过滤会返回重叠日期。
+   * 这里按日期去重，避免上月日合计被算两遍。
+   */
+  const dayMap = new Map<string, number>()
+  for (const { day, dayElePq } of dayElecQuantity31.sevenEleList || []) {
+    if (dayElePq === '' || dayElePq == null) continue
+    const value = Number(dayElePq)
+    if (!Number.isFinite(value)) continue
+    dayMap.set(String(day), value)
+  }
+  const days = Array.from(dayMap, ([day, value]) => ({ day, value })).sort(
+    (a, b) => a.day.localeCompare(b.day)
+  )
 
-  const months = (monthElecQuantity.mothEleList || [])
-    .map(({ month, monthEleNum, monthEleCost }) => ({
-      month: String(month),
-      pq: asNumber(monthEleNum),
-      cost: asNumber(monthEleCost)
-    }))
-    .sort((a, b) => a.month.localeCompare(b.month))
+  const monthMap = new Map<string, { pq: number; cost: number }>()
+  for (const { month, monthEleNum, monthEleCost } of monthElecQuantity
+    .mothEleList || []) {
+    const key = String(month)
+    const pq = asNumber(monthEleNum)
+    const cost = asNumber(monthEleCost)
+    const existing = monthMap.get(key)
+    // 同一月份出现多条时保留已结算的那条（电量或金额更大）。
+    if (!existing || pq > existing.pq || cost > existing.cost) {
+      monthMap.set(key, {
+        pq: existing ? Math.max(existing.pq, pq) : pq,
+        cost: existing ? Math.max(existing.cost, cost) : cost
+      })
+    }
+  }
+  const months = Array.from(monthMap, ([month, item]) => ({
+    month,
+    pq: item.pq,
+    cost: item.cost
+  })).sort((a, b) => a.month.localeCompare(b.month))
 
   const now = new Date()
   const monthKey = monthKeyOf(now)
@@ -249,13 +267,16 @@ export function buildUsageSummary(payload: GridAccountPayload): UsageSummary {
   const monthRow = months.find(({ month }) => month === monthKey)
   const previousRow = months.find(({ month }) => month === previousMonthKey)
   const dailyMonthUsage = sumDays(monthKey)
-  const payloadMonthUsage = asNumber(payload.monthTotal)
+  /**
+   * 本月只信“本月日数据 / 本月台账”。接口的 totalPq 可能按最近 31 天统计，
+   * 月初会把上个月的电量算进本月，导致后续和上月重复累加。
+   */
   const monthUsage =
-    payloadMonthUsage > 0
-      ? payloadMonthUsage
+    dailyMonthUsage > 0
+      ? dailyMonthUsage
       : monthRow && monthRow.pq > 0
         ? monthRow.pq
-        : dailyMonthUsage
+        : 0
 
   // 上月优先用日数据求和：月台账在月初常常还没结算完。
   const previousDailyUsage = sumDays(previousMonthKey)
